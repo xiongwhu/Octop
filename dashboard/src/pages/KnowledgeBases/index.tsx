@@ -45,6 +45,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  Globe,
   LayoutGrid,
   List as ListIcon,
   ListTree,
@@ -56,6 +57,7 @@ import {
   PencilLine,
   Plus,
   RefreshCw,
+  ExternalLink,
   Search,
   Settings,
   Signpost,
@@ -66,6 +68,7 @@ import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import cx from "classnames";
 
+import SegmentPreview from "./SegmentPreview";
 import { useCurrentUser } from "../../hooks/useCurrentUser";
 import { userCan } from "../../utils/permissions";
 import type { OctopUser } from "../../api/modules/auth";
@@ -77,6 +80,7 @@ import {
   type KnowledgeCapability,
   type KnowledgeRerankOptions,
   type KnowledgeDocument,
+  type KnowledgeDocumentChunks,
   type KnowledgeGraphOptions,
   type KnowledgeOnnxModel,
 } from "../../api/modules/knowledgeBases";
@@ -96,6 +100,7 @@ import {
   OctopCardGrid,
   OctopCardHeader,
   OctopCardHeaderActions,
+  OctopCardHint,
   OctopCardIcon,
   OctopCardMoreBtn,
   OctopCardNameRow,
@@ -121,6 +126,12 @@ import { useIsMobile } from "../../hooks/useIsMobile";
 import { useListPanelCollapsed } from "../../hooks/useListPanelCollapsed";
 import { useServerTimezone } from "../../hooks/useServerTimezone";
 import PageShell from "../../layouts/PageShell";
+import AgentSelector from "../../components/AgentSelector";
+import { useAgent } from "../../context/AgentContext";
+import { ownedExperts } from "../../utils/sharedExpert";
+import type { AtomItem } from "../../api/modules/memoryDashboard";
+import MemoryAtlas from "../Agent/Memory/MemoryAtlas";
+import { AtomDetailDrawer } from "../Agent/Memory/MemoryTree";
 import { apiErrorMessage, isNotFoundApiError } from "../../utils/apiError";
 import { saveBlobAsFile } from "../../utils/saveBlobAsFile";
 import { createDetailRequestGate } from "../../utils/detailRequestGate";
@@ -149,6 +160,7 @@ import {
   knowledgeFileNameParts,
   knowledgeMoveKey,
   shouldOpenKnowledgeFolder,
+  summarizeKnowledgeFolder,
   type KnowledgeFileTreeNode,
   type KnowledgeMoveTreeNode,
 } from "./knowledgeFolder";
@@ -168,6 +180,12 @@ import TextDocumentEditorModal, {
   type TextDocumentFormat,
 } from "./TextDocumentEditorModal";
 import { KnowledgeAdvancedSettingsForm } from "./KnowledgeAdvancedSettingsForm";
+import {
+  defaultKnowledgeBaseConfig,
+  KnowledgeBaseConfigFields,
+  normalizeKnowledgeBaseConfig,
+  validateKnowledgeBaseConfigClient,
+} from "./KnowledgeBaseConfigFields";
 import { KnowledgeBaseCard } from "./KnowledgeBaseCard";
 import KnowledgeGraphModal from "./KnowledgeGraphModal";
 import { KnowledgeSettingsDrawer } from "./KnowledgeSettingsDrawer";
@@ -316,8 +334,108 @@ function ReadinessRow({
   );
 }
 
-export default function KnowledgeBasesPage() {
+function MissingProviderNotice({
+  stale,
+  storedId,
+  draftId,
+  model,
+  hintKey,
+}: {
+  stale?: string;
+  storedId?: string;
+  draftId?: string;
+  model: string;
+  hintKey:
+    | "providerMissingEmbedding"
+    | "providerMissingOcr"
+    | "providerMissingRerank"
+    | "providerMissingGraph";
+}) {
   const { t } = useTranslation();
+  if (stale !== "provider_not_found" || !storedId || draftId !== storedId) {
+    return null;
+  }
+  return (
+    <Alert
+      type="error"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message={t(`knowledgeBases.${hintKey}`, { model: model || "—" })}
+    />
+  );
+}
+
+function withMissingProviderOption(
+  options: { value: string; label: string }[],
+  stale: string | undefined,
+  storedId: string | undefined,
+  draftId: string | undefined,
+  missingLabel: string,
+) {
+  if (stale !== "provider_not_found" || !storedId || draftId !== storedId) {
+    return options;
+  }
+  if (options.some((option) => option.value === storedId)) return options;
+  return [{ value: storedId, label: missingLabel }, ...options];
+}
+
+function KnowledgeMemoryTab() {
+  const { t } = useTranslation();
+  const { activeAgentId, agents } = useAgent();
+  const ownedAgents = useMemo(() => ownedExperts(agents), [agents]);
+  const activeAgent = ownedAgents.find((a) => a.agent_id === activeAgentId);
+  const agentId = activeAgent?.agent_id ?? null;
+  const [selectedAtom, setSelectedAtom] = useState<AtomItem | null>(null);
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+        height: "100%",
+        minHeight: 0,
+      }}
+    >
+      <div>
+        <AgentSelector showTeams={false} />
+      </div>
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        {agentId ? (
+          <MemoryAtlas
+            agentId={agentId}
+            version={0}
+            onOpen={setSelectedAtom}
+            query=""
+            type=""
+          />
+        ) : (
+          <Empty description={t("memory.noAgentSelected")} />
+        )}
+      </div>
+      {agentId && selectedAtom && (
+        <AtomDetailDrawer
+          open
+          atom={selectedAtom}
+          agentId={agentId}
+          onClose={() => setSelectedAtom(null)}
+          readOnly
+        />
+      )}
+    </div>
+  );
+}
+
+export default function KnowledgeBasesPage() {
+  const [pageTab, setPageTab] = useState<"mine" | "memory">("mine");
+  const { t, i18n } = useTranslation();
   const { modal, message } = App.useApp();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -346,6 +464,13 @@ export default function KnowledgeBasesPage() {
     KNOWLEDGE_DOC_TREE_ROOT,
   ]);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [webModalOpen, setWebModalOpen] = useState(false);
+  const [webUrl, setWebUrl] = useState("");
+  const [webAction, setWebAction] = useState<"preview" | "add" | null>(null);
+  const [webPreview, setWebPreview] = useState<Awaited<
+    ReturnType<typeof knowledgeBasesApi.previewWebPage>
+  > | null>(null);
+  const [refreshingPage, setRefreshingPage] = useState<string | null>(null);
   const [folderName, setFolderName] = useState("");
   const [renameModalOpen, setRenameModalOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<KnowledgeDocument | null>(
@@ -377,6 +502,7 @@ export default function KnowledgeBasesPage() {
     {
       provider_id: string;
       provider_name: string;
+      provider_display_name?: string | null;
       models: { id: string; name: string }[];
     }[]
   >([]);
@@ -423,6 +549,7 @@ export default function KnowledgeBasesPage() {
     {
       provider_id: string;
       provider_name: string;
+      provider_display_name?: string | null;
       models: { id: string; name: string }[];
     }[]
   >([]);
@@ -445,9 +572,9 @@ export default function KnowledgeBasesPage() {
   const [previewAsMarkdown, setPreviewAsMarkdown] = useState(false);
   const [previewMode, setPreviewMode] = useState<"file" | "chunks">("file");
   const [previewFileAvailable, setPreviewFileAvailable] = useState(true);
-  const [chunkItems, setChunkItems] = useState<
-    { ordinal: number; text: string }[]
-  >([]);
+  const [chunkData, setChunkData] = useState<KnowledgeDocumentChunks | null>(
+    null,
+  );
   const [chunkLoading, setChunkLoading] = useState(false);
   const [chunkError, setChunkError] = useState<string | null>(null);
   const [previewMaximized, setPreviewMaximized] = useState(false);
@@ -661,7 +788,7 @@ export default function KnowledgeBasesPage() {
     setPreviewMode("file");
     setPreviewFileAvailable(true);
     chunkRequestRef.current += 1;
-    setChunkItems([]);
+    setChunkData(null);
     setChunkLoading(false);
     setChunkError(null);
     setPreviewMaximized(false);
@@ -759,6 +886,7 @@ export default function KnowledgeBasesPage() {
   const [baseVisibility, setBaseVisibility] =
     useState<ResourceVisibilityMode>("owner");
   const [baseGroupIds, setBaseGroupIds] = useState<string[]>([]);
+  const [baseConfig, setBaseConfig] = useState(defaultKnowledgeBaseConfig);
   const [uploadState, setUploadState] = useState<{
     baseId: string;
     filename: string;
@@ -816,7 +944,6 @@ export default function KnowledgeBasesPage() {
         knowledgeBasename(b.path || b.filename),
       );
     });
-  const cardEntries = folderEntries.filter((document) => !document.is_dir);
   const folderCrumbs = knowledgeBreadcrumb(
     currentFolder,
     selected?.name || t("knowledgeBases.documents"),
@@ -1250,6 +1377,7 @@ export default function KnowledgeBasesPage() {
     setDefaultOpenChecked(false);
     setBaseVisibility("owner");
     setBaseGroupIds([]);
+    setBaseConfig(defaultKnowledgeBaseConfig());
     setEditingBaseId(null);
     setBaseDrawerOpen(true);
   };
@@ -1266,6 +1394,18 @@ export default function KnowledgeBasesPage() {
     setDefaultOpenChecked(base.default_open);
     setBaseVisibility(base.visibility ?? (base.shared ? "all" : "owner"));
     setBaseGroupIds(base.group_ids ?? []);
+    setBaseConfig({
+      ...defaultKnowledgeBaseConfig(),
+      ...base.config,
+      index: {
+        ...defaultKnowledgeBaseConfig().index,
+        ...base.config?.index,
+      },
+      query: {
+        ...defaultKnowledgeBaseConfig().query,
+        ...base.config?.query,
+      },
+    });
     setEditingBaseId(base.id);
     setBaseDrawerOpen(true);
   };
@@ -1282,6 +1422,18 @@ export default function KnowledgeBasesPage() {
       message.error(t("resourceVisibility.needGroup"));
       return;
     }
+    const configError = validateKnowledgeBaseConfigClient(
+      baseConfig,
+      capability ?? undefined,
+    );
+    if (configError === "overlap") {
+      message.error(t("knowledgeBases.chunkOverlapLimit"));
+      return;
+    }
+    if (configError === "candidateK") {
+      message.error(t("knowledgeBases.rerankCandidateKLimit"));
+      return;
+    }
     const avatarFile = pendingAvatarFile;
     const payload = {
       ...values,
@@ -1295,6 +1447,7 @@ export default function KnowledgeBasesPage() {
       shared: baseVisibility !== "owner",
       visibility: baseVisibility,
       group_ids: baseGroupIds,
+      config: normalizeKnowledgeBaseConfig(baseConfig),
     };
     try {
       let next = editingId
@@ -1779,6 +1932,68 @@ export default function KnowledgeBasesPage() {
     }
   };
 
+  const addWebPage = async (action: "preview" | "add" = "add") => {
+    if (!selected || webAction) return;
+    const url = webUrl.trim();
+    if (!url) return;
+    setWebAction(action);
+    try {
+      if (action === "preview") {
+        const preview = await knowledgeBasesApi.previewWebPage(
+          selected.id,
+          url,
+        );
+        if (selectedIdRef.current === selected.id) setWebPreview(preview);
+        return;
+      }
+      await knowledgeBasesApi.addWebPage(selected.id, {
+        preview_hash: webPreview?.preview_hash,
+        url,
+        ...(currentFolder ? { path: currentFolder } : {}),
+      });
+      message.success(t("knowledgeBases.addWebPageSuccess"));
+      setWebModalOpen(false);
+      setWebUrl("");
+      if (selectedIdRef.current === selected.id)
+        await loadDetail(selected.id, { silent: true });
+    } catch (error) {
+      setWebPreview(null);
+      message.error(
+        apiErrorMessage(error, t("knowledgeBases.addWebPageFailed"), t),
+      );
+    } finally {
+      setWebAction(null);
+    }
+  };
+
+  const refetchWebPage = async (documentId: string) => {
+    if (!selected || refreshingPage) return;
+    setRefreshingPage(documentId);
+    const done = message.loading(t("knowledgeBases.refetchWebPagePending"), 0);
+    try {
+      const { changed } = await knowledgeBasesApi.refetchWebPage(
+        selected.id,
+        documentId,
+      );
+      message.success(
+        t(
+          changed
+            ? "knowledgeBases.refetchWebPageSuccess"
+            : "knowledgeBases.refetchWebPageUnchanged",
+        ),
+      );
+      if (selectedIdRef.current === selected.id)
+        await loadDetail(selected.id, { silent: true });
+    } catch (error) {
+      message.error(
+        apiErrorMessage(error, t("knowledgeBases.refetchWebPageFailed"), t),
+      );
+    } finally {
+      done();
+      setRefreshingPage(null);
+    }
+  };
+
   const openRenameFolder = (document: KnowledgeDocument) => {
     setRenameTarget(document);
     setRenameName(knowledgeBasename(document.path || document.filename));
@@ -1922,10 +2137,10 @@ export default function KnowledgeBasesPage() {
     try {
       const body = await knowledgeBasesApi.listDocumentChunks(kbId, documentId);
       if (chunkRequestRef.current !== request) return;
-      setChunkItems(body.chunks);
+      setChunkData(body);
     } catch (error) {
       if (chunkRequestRef.current !== request) return;
-      setChunkItems([]);
+      setChunkData(null);
       setChunkError(
         apiErrorMessage(error, t("knowledgeBases.chunksFailed"), t),
       );
@@ -1964,7 +2179,7 @@ export default function KnowledgeBasesPage() {
     setMdFindHitCount(0);
     setPreviewFileAvailable(filePreview);
     setPreviewMode(filePreview ? mode : "chunks");
-    setChunkItems([]);
+    setChunkData(null);
     setChunkError(null);
     if (mode === "chunks" || !filePreview) {
       void loadDocumentChunks(selected.id, document.id);
@@ -2211,7 +2426,20 @@ export default function KnowledgeBasesPage() {
   const documentMenuItems = (
     document: KnowledgeDocument,
   ): MenuProps["items"] => {
-    if (!canWriteSelected) return [];
+    const sourceItems: MenuProps["items"] = [];
+    if (!document.is_dir && document.source_url?.startsWith("https://")) {
+      const sourceUrl = document.source_url;
+      sourceItems.push({
+        key: "source",
+        icon: <ExternalLink size={14} />,
+        label: t("knowledgeBases.openSourcePage"),
+        onClick: ({ domEvent }) => {
+          domEvent.stopPropagation();
+          window.open(sourceUrl, "_blank", "noopener,noreferrer");
+        },
+      });
+    }
+    if (!canWriteSelected) return sourceItems;
     const confirmDelete = () => {
       modal.confirm({
         title: document.is_dir
@@ -2252,6 +2480,22 @@ export default function KnowledgeBasesPage() {
           });
         },
       });
+    }
+    if (sourceItems.length) {
+      items.push(
+        {
+          key: "refetch",
+          disabled:
+            !!refreshingPage || !["ready", "failed"].includes(document.status),
+          icon: <Globe size={14} />,
+          label: t("knowledgeBases.refetchWebPage"),
+          onClick: ({ domEvent }) => {
+            domEvent.stopPropagation();
+            void refetchWebPage(document.id);
+          },
+        },
+        ...sourceItems,
+      );
     }
     items.push(
       {
@@ -2450,7 +2694,8 @@ export default function KnowledgeBasesPage() {
       ) : (
         <Tabs
           className={styles.pageTabs}
-          activeKey="mine"
+          activeKey={pageTab}
+          onChange={(key) => setPageTab(key as "mine" | "memory")}
           items={[
             {
               key: "mine",
@@ -2721,6 +2966,19 @@ export default function KnowledgeBasesPage() {
                                   }}
                                 >
                                   {t("knowledgeBases.createFolder")}
+                                </Button>
+                              ) : null}
+                              {canWriteSelected ? (
+                                <Button
+                                  icon={<Globe size={14} />}
+                                  disabled={isAtDocumentLimit}
+                                  onClick={() => {
+                                    setWebPreview(null);
+                                    setWebUrl("");
+                                    setWebModalOpen(true);
+                                  }}
+                                >
+                                  {t("knowledgeBases.addWebPage")}
                                 </Button>
                               ) : null}
                               {canWriteSelected ? (
@@ -3004,64 +3262,77 @@ export default function KnowledgeBasesPage() {
                                   />
                                 )
                               ) : showDocsCards ? (
-                                cardEntries.length === 0 ? (
-                                  <Empty
-                                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                                    description={t(
-                                      "knowledgeBases.emptyFolderFiles",
-                                    )}
-                                  />
-                                ) : (
-                                  <OctopCardGrid className={styles.docCardGrid}>
-                                    {cardEntries.map((document) => {
-                                      const name = knowledgeBasename(
-                                        document.path || document.filename,
+                                <OctopCardGrid className={styles.docCardGrid}>
+                                  {folderEntries.map((document) => {
+                                    const name = knowledgeBasename(
+                                      document.path || document.filename,
+                                    );
+                                    if (document.is_dir) {
+                                      const summary = summarizeKnowledgeFolder(
+                                        document,
+                                        documents,
                                       );
-                                      const spec = fileTreeIconSpec(name);
-                                      const FormatIcon = spec.Icon;
-                                      const typeLabel =
-                                        fileExtensionLabel(name) ||
-                                        t("knowledgeBases.file");
-                                      const updatedLabel = formatServerDateTime(
-                                        document.updated_at,
-                                        timeZone,
-                                      );
-                                      const excerpt =
-                                        document.chunk_excerpt?.trim() || "";
+                                      const updatedLabel =
+                                        summary.updatedAt > 0
+                                          ? formatServerDateTime(
+                                              summary.updatedAt,
+                                              timeZone,
+                                            )
+                                          : "";
+                                      const previewItems =
+                                        summary.previewNames.join(
+                                          i18n.language?.startsWith("zh")
+                                            ? "、"
+                                            : ", ",
+                                        );
+                                      const previewText =
+                                        summary.previewNames.length === 0
+                                          ? ""
+                                          : summary.moreCount > 0
+                                          ? t(
+                                              "knowledgeBases.folderPreviewMore",
+                                              {
+                                                items: previewItems,
+                                                count: summary.moreCount,
+                                              },
+                                            )
+                                          : t(
+                                              "knowledgeBases.folderPreviewItems",
+                                              { items: previewItems },
+                                            );
                                       return (
                                         <OctopCard
                                           key={document.id}
                                           className={styles.docEntryCard}
+                                          aria-label={name}
+                                          clickable
+                                          onClick={(event) => {
+                                            if (
+                                              shouldOpenKnowledgeFolder(
+                                                true,
+                                                event,
+                                              )
+                                            ) {
+                                              setCurrentFolder(
+                                                document.path ||
+                                                  document.filename,
+                                              );
+                                            }
+                                          }}
                                         >
                                           <OctopCardHeader centered>
-                                            <Tooltip
-                                              title={
-                                                <span>
-                                                  {name}
-                                                  <br />
-                                                  {t(
-                                                    "knowledgeBases.fileType",
-                                                  )}{" "}
-                                                  {typeLabel}
-                                                </span>
-                                              }
+                                            <OctopCardIcon
+                                              aria-hidden
+                                              style={{
+                                                color: FOLDER_ICON_COLOR,
+                                                background: `${FOLDER_ICON_COLOR}14`,
+                                              }}
                                             >
-                                              <span
-                                                className={styles.docIconTip}
-                                              >
-                                                <OctopCardIcon
-                                                  style={{
-                                                    color: spec.color,
-                                                    background: `${spec.color}14`,
-                                                  }}
-                                                >
-                                                  <FormatIcon
-                                                    size={22}
-                                                    strokeWidth={2}
-                                                  />
-                                                </OctopCardIcon>
-                                              </span>
-                                            </Tooltip>
+                                              <Folder
+                                                size={22}
+                                                strokeWidth={2}
+                                              />
+                                            </OctopCardIcon>
                                             <OctopCardTitleBlock>
                                               <OctopCardNameRow>
                                                 {renderEntryName(
@@ -3072,87 +3343,200 @@ export default function KnowledgeBasesPage() {
                                                     rename: false,
                                                   },
                                                 )}
-                                                <Tooltip
-                                                  title={
-                                                    document.error_message ||
-                                                    t(
-                                                      `knowledgeBases.statuses.${document.status}`,
-                                                    )
-                                                  }
+                                                <OctopCardState
+                                                  style={{
+                                                    color: FOLDER_ICON_COLOR,
+                                                    background: `${FOLDER_ICON_COLOR}14`,
+                                                  }}
                                                 >
-                                                  <OctopCardState
-                                                    style={documentStatusStyle(
-                                                      document.status,
-                                                    )}
-                                                  >
-                                                    {t(
-                                                      `knowledgeBases.statusesShort.${document.status}`,
-                                                    )}
-                                                  </OctopCardState>
-                                                </Tooltip>
+                                                  {t("knowledgeBases.folder")}
+                                                </OctopCardState>
                                               </OctopCardNameRow>
                                             </OctopCardTitleBlock>
-                                            <OctopCardHeaderActions>
+                                            <OctopCardHeaderActions data-kb-doc-actions="">
                                               {renderDocumentMenu(document)}
                                             </OctopCardHeaderActions>
                                           </OctopCardHeader>
                                           <div className={styles.docFacts}>
                                             <div className={styles.docFactRow}>
                                               <span>
-                                                {formatBytes(
-                                                  document.byte_size,
-                                                )}
-                                              </span>
-                                              <span
-                                                className={styles.docFactDot}
-                                                aria-hidden
-                                              >
-                                                ·
-                                              </span>
-                                              <span>
                                                 {t(
-                                                  "knowledgeBases.chunkCount",
-                                                  {
-                                                    count: document.chunk_count,
-                                                  },
+                                                  "knowledgeBases.folderFileCount",
+                                                  { count: summary.fileCount },
                                                 )}
                                               </span>
-                                              <span
-                                                className={styles.docFactTime}
-                                                title={updatedLabel}
-                                              >
-                                                {updatedLabel}
-                                              </span>
+                                              {summary.subfolderCount > 0 ? (
+                                                <>
+                                                  <span
+                                                    className={
+                                                      styles.docFactDot
+                                                    }
+                                                    aria-hidden
+                                                  >
+                                                    ·
+                                                  </span>
+                                                  <span>
+                                                    {t(
+                                                      "knowledgeBases.folderSubfolderCount",
+                                                      {
+                                                        count:
+                                                          summary.subfolderCount,
+                                                      },
+                                                    )}
+                                                  </span>
+                                                </>
+                                              ) : null}
+                                              {updatedLabel ? (
+                                                <span
+                                                  className={styles.docFactTime}
+                                                  title={updatedLabel}
+                                                >
+                                                  {updatedLabel}
+                                                </span>
+                                              ) : null}
                                             </div>
                                           </div>
                                           <p
                                             className={cx(
                                               styles.docExcerpt,
-                                              !excerpt &&
+                                              !previewText &&
                                                 styles.docExcerptEmpty,
                                             )}
-                                            title={excerpt || undefined}
+                                            title={previewText || undefined}
                                           >
-                                            {excerpt ||
+                                            {previewText ||
                                               t(
-                                                "knowledgeBases.chunkExcerptEmpty",
+                                                "knowledgeBases.folderEmptyExcerpt",
                                               )}
                                           </p>
                                           <OctopCardFooter>
                                             <OctopCardFooterStart>
-                                              <OctopCardChips
-                                                data-kb-doc-actions=""
-                                                onClick={(event) =>
-                                                  event.stopPropagation()
+                                              <OctopCardHint>
+                                                {t(
+                                                  "knowledgeBases.clickToOpenFolder",
+                                                )}
+                                              </OctopCardHint>
+                                            </OctopCardFooterStart>
+                                          </OctopCardFooter>
+                                        </OctopCard>
+                                      );
+                                    }
+                                    const spec = fileTreeIconSpec(name);
+                                    const FormatIcon = spec.Icon;
+                                    const typeLabel =
+                                      fileExtensionLabel(name) ||
+                                      t("knowledgeBases.file");
+                                    const updatedLabel = formatServerDateTime(
+                                      document.updated_at,
+                                      timeZone,
+                                    );
+                                    const excerpt =
+                                      document.chunk_excerpt?.trim() || "";
+                                    return (
+                                      <OctopCard
+                                        key={document.id}
+                                        className={styles.docEntryCard}
+                                      >
+                                        <OctopCardHeader centered>
+                                          <Tooltip
+                                            title={
+                                              <span>
+                                                {name}
+                                                <br />
+                                                {t(
+                                                  "knowledgeBases.fileType",
+                                                )}{" "}
+                                                {typeLabel}
+                                              </span>
+                                            }
+                                          >
+                                            <span className={styles.docIconTip}>
+                                              <OctopCardIcon
+                                                style={{
+                                                  color: spec.color,
+                                                  background: `${spec.color}14`,
+                                                }}
+                                              >
+                                                <FormatIcon
+                                                  size={22}
+                                                  strokeWidth={2}
+                                                />
+                                              </OctopCardIcon>
+                                            </span>
+                                          </Tooltip>
+                                          <OctopCardTitleBlock>
+                                            <OctopCardNameRow>
+                                              {renderEntryName(
+                                                document,
+                                                octopCardStyles.name,
+                                                {
+                                                  extension: false,
+                                                  rename: false,
+                                                },
+                                              )}
+                                              <Tooltip
+                                                title={
+                                                  document.error_message ||
+                                                  t(
+                                                    `knowledgeBases.statuses.${document.status}`,
+                                                  )
                                                 }
                                               >
-                                                {renderDocumentQuickActions(
-                                                  document,
-                                                  "start",
-                                                )}
-                                              </OctopCardChips>
-                                            </OctopCardFooterStart>
-                                            <OctopCardFooterRight
+                                                <OctopCardState
+                                                  style={documentStatusStyle(
+                                                    document.status,
+                                                  )}
+                                                >
+                                                  {t(
+                                                    `knowledgeBases.statusesShort.${document.status}`,
+                                                  )}
+                                                </OctopCardState>
+                                              </Tooltip>
+                                            </OctopCardNameRow>
+                                          </OctopCardTitleBlock>
+                                          <OctopCardHeaderActions>
+                                            {renderDocumentMenu(document)}
+                                          </OctopCardHeaderActions>
+                                        </OctopCardHeader>
+                                        <div className={styles.docFacts}>
+                                          <div className={styles.docFactRow}>
+                                            <span>
+                                              {formatBytes(document.byte_size)}
+                                            </span>
+                                            <span
+                                              className={styles.docFactDot}
+                                              aria-hidden
+                                            >
+                                              ·
+                                            </span>
+                                            <span>
+                                              {t("knowledgeBases.chunkCount", {
+                                                count: document.chunk_count,
+                                              })}
+                                            </span>
+                                            <span
+                                              className={styles.docFactTime}
+                                              title={updatedLabel}
+                                            >
+                                              {updatedLabel}
+                                            </span>
+                                          </div>
+                                        </div>
+                                        <p
+                                          className={cx(
+                                            styles.docExcerpt,
+                                            !excerpt && styles.docExcerptEmpty,
+                                          )}
+                                          title={excerpt || undefined}
+                                        >
+                                          {excerpt ||
+                                            t(
+                                              "knowledgeBases.chunkExcerptEmpty",
+                                            )}
+                                        </p>
+                                        <OctopCardFooter>
+                                          <OctopCardFooterStart>
+                                            <OctopCardChips
                                               data-kb-doc-actions=""
                                               onClick={(event) =>
                                                 event.stopPropagation()
@@ -3160,15 +3544,26 @@ export default function KnowledgeBasesPage() {
                                             >
                                               {renderDocumentQuickActions(
                                                 document,
-                                                "end",
+                                                "start",
                                               )}
-                                            </OctopCardFooterRight>
-                                          </OctopCardFooter>
-                                        </OctopCard>
-                                      );
-                                    })}
-                                  </OctopCardGrid>
-                                )
+                                            </OctopCardChips>
+                                          </OctopCardFooterStart>
+                                          <OctopCardFooterRight
+                                            data-kb-doc-actions=""
+                                            onClick={(event) =>
+                                              event.stopPropagation()
+                                            }
+                                          >
+                                            {renderDocumentQuickActions(
+                                              document,
+                                              "end",
+                                            )}
+                                          </OctopCardFooterRight>
+                                        </OctopCardFooter>
+                                      </OctopCard>
+                                    );
+                                  })}
+                                </OctopCardGrid>
                               ) : (
                                 <ResizableTable
                                   storageKey="kb-documents"
@@ -3531,6 +3926,11 @@ export default function KnowledgeBasesPage() {
                 </div>
               ),
             },
+            {
+              key: "memory",
+              label: <TabLabel>{t("knowledgeBases.myMemory")}</TabLabel>,
+              children: <KnowledgeMemoryTab />,
+            },
           ]}
         />
       )}
@@ -3554,7 +3954,7 @@ export default function KnowledgeBasesPage() {
                   next === "chunks" &&
                   selected &&
                   previewDocId &&
-                  chunkItems.length === 0
+                  !chunkData?.chunks.length
                 ) {
                   void loadDocumentChunks(selected.id, previewDocId);
                 }
@@ -3674,6 +4074,8 @@ export default function KnowledgeBasesPage() {
             : styles.previewModalContent,
         }}
         styles={{
+          // Mobile modal margins otherwise size the header to its long filename.
+          header: { width: "100%", minWidth: 0 },
           body: {
             // Desired height only — the content flex column + max-height
             // (see .previewModalContent) shrinks this when the viewport
@@ -3694,20 +4096,13 @@ export default function KnowledgeBasesPage() {
               <Spin />
             ) : chunkError ? (
               <Alert type="error" showIcon message={chunkError} />
-            ) : chunkItems.length === 0 ? (
+            ) : !chunkData?.chunks.length ? (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
                 description={t("knowledgeBases.chunksEmpty")}
               />
             ) : (
-              chunkItems.map((chunk) => (
-                <article key={chunk.ordinal} className={styles.chunkCard}>
-                  <div className={styles.chunkCardLabel}>
-                    {t("knowledgeBases.chunkLabel", { n: chunk.ordinal + 1 })}
-                  </div>
-                  <pre className={styles.chunkCardText}>{chunk.text}</pre>
-                </article>
-              ))
+              <SegmentPreview data={chunkData} />
             )}
           </div>
         ) : previewKind && previewDocId ? (
@@ -3905,6 +4300,60 @@ export default function KnowledgeBasesPage() {
         ) : (
           <pre className={styles.previewBody}>{previewText}</pre>
         )}
+      </Modal>
+
+      <Modal
+        title={t("knowledgeBases.addWebPage")}
+        open={webModalOpen}
+        onCancel={() => !webAction && setWebModalOpen(false)}
+        closable={!webAction}
+        cancelButtonProps={{ disabled: !!webAction }}
+        onOk={() => void addWebPage()}
+        okText={t("knowledgeBases.addWebPageOk")}
+        cancelText={t("common.cancel")}
+        okButtonProps={{
+          loading: webAction === "add",
+          disabled: !webUrl.trim() || !!webAction,
+        }}
+        destroyOnHidden
+      >
+        <Input
+          value={webUrl}
+          disabled={!!webAction}
+          maxLength={2048}
+          aria-label={t("knowledgeBases.webPageUrl")}
+          onChange={(event) => {
+            setWebPreview(null);
+            setWebUrl(event.target.value);
+          }}
+          placeholder="https://example.com/docs/page"
+          inputMode="url"
+          autoFocus
+          onPressEnter={(event) => {
+            if (!isImeComposing(event)) void addWebPage();
+          }}
+        />
+        <p className={styles.settingsHint}>
+          {t("knowledgeBases.addWebPageHint")}
+        </p>
+        <Button
+          icon={<Eye size={14} />}
+          onClick={() => void addWebPage("preview")}
+          loading={webAction === "preview"}
+          disabled={!!webAction || !webUrl.trim()}
+        >
+          {t("knowledgeBases.previewWebPage")}
+        </Button>
+        {webPreview ? (
+          <div aria-live="polite">
+            <Typography.Paragraph strong ellipsis={{ tooltip: true }}>
+              {webPreview.filename}
+            </Typography.Paragraph>
+            <pre className={styles.previewBody} style={{ maxHeight: "32vh" }}>
+              {webPreview.excerpt}
+            </pre>
+          </div>
+        ) : null}
       </Modal>
 
       <Modal
@@ -4224,6 +4673,15 @@ export default function KnowledgeBasesPage() {
               </div>
             </ResourceVisibilityGate>
           </div>
+          <KnowledgeBaseConfigFields
+            key={`${editingBaseId ?? "create"}-${
+              baseDrawerOpen ? "open" : "closed"
+            }`}
+            value={baseConfig}
+            globalDefaults={capability ?? undefined}
+            isEditing={Boolean(editingBaseId)}
+            onChange={setBaseConfig}
+          />
         </Form>
       </Drawer>
 
@@ -4337,6 +4795,13 @@ export default function KnowledgeBasesPage() {
               </Radio.Group>
               {featureBackend === "remote" ? (
                 <div className={styles.featureFields}>
+                  <MissingProviderNotice
+                    stale={capability?.stale_reason}
+                    storedId={capability?.provider_id}
+                    draftId={featureProviderId}
+                    model={capability?.selected_model || ""}
+                    hintKey="providerMissingEmbedding"
+                  />
                   <Select
                     value={featureProviderId}
                     onChange={(id) => {
@@ -4344,10 +4809,20 @@ export default function KnowledgeBasesPage() {
                       setFeatureModel(undefined);
                     }}
                     placeholder={t("knowledgeBases.selectProvider")}
-                    options={remoteProviders.map((provider) => ({
-                      value: provider.provider_id,
-                      label: provider.provider_name,
-                    }))}
+                    options={withMissingProviderOption(
+                      remoteProviders.map((provider) => ({
+                        value: provider.provider_id,
+                        label:
+                          provider.provider_display_name?.trim() ||
+                          provider.provider_name,
+                      })),
+                      capability?.stale_reason,
+                      capability?.provider_id,
+                      featureProviderId,
+                      t("knowledgeBases.providerMissingOption", {
+                        id: capability?.provider_id || "",
+                      }),
+                    )}
                     notFoundContent={t("knowledgeBases.noProviders")}
                   />
                   <div className={styles.onnxModelList}>
@@ -4375,6 +4850,10 @@ export default function KnowledgeBasesPage() {
                       );
                     })}
                     {featureProviderId &&
+                    !(
+                      capability?.stale_reason === "provider_not_found" &&
+                      featureProviderId === capability.provider_id
+                    ) &&
                     (remoteProviders.find(
                       (provider) => provider.provider_id === featureProviderId,
                     )?.models.length ?? 0) === 0 ? (
@@ -4574,6 +5053,13 @@ export default function KnowledgeBasesPage() {
                           showIcon
                           message={t("knowledgeBases.ocrRemotePrivacy")}
                         />
+                        <MissingProviderNotice
+                          stale={capability?.ocr.stale_reason}
+                          storedId={capability?.ocr.provider_id}
+                          draftId={ocrProviderId}
+                          model={capability?.ocr.model || ""}
+                          hintKey="providerMissingOcr"
+                        />
                         <Select
                           value={ocrProviderId}
                           onChange={(id) => {
@@ -4581,10 +5067,20 @@ export default function KnowledgeBasesPage() {
                             setOcrModel(undefined);
                           }}
                           placeholder={t("knowledgeBases.selectProvider")}
-                          options={ocrRemoteProviders.map((provider) => ({
-                            value: provider.provider_id,
-                            label: provider.provider_name,
-                          }))}
+                          options={withMissingProviderOption(
+                            ocrRemoteProviders.map((provider) => ({
+                              value: provider.provider_id,
+                              label:
+                                provider.provider_display_name?.trim() ||
+                                provider.provider_name,
+                            })),
+                            capability?.ocr.stale_reason,
+                            capability?.ocr.provider_id,
+                            ocrProviderId,
+                            t("knowledgeBases.providerMissingOption", {
+                              id: capability?.ocr.provider_id || "",
+                            }),
+                          )}
                           notFoundContent={t("knowledgeBases.ocrNoProviders")}
                         />
                         <Select
@@ -4628,6 +5124,13 @@ export default function KnowledgeBasesPage() {
                 </div>
                 {rerankEnabledDraft ? (
                   <div className={styles.featureFields}>
+                    <MissingProviderNotice
+                      stale={capability?.rerank?.stale_reason}
+                      storedId={capability?.rerank?.provider_id}
+                      draftId={rerankProviderId}
+                      model={capability?.rerank?.model || ""}
+                      hintKey="providerMissingRerank"
+                    />
                     <Select
                       value={rerankProviderId}
                       onChange={(id) => {
@@ -4635,10 +5138,20 @@ export default function KnowledgeBasesPage() {
                         setRerankModel(undefined);
                       }}
                       placeholder={t("knowledgeBases.selectProvider")}
-                      options={rerankProviders.map((provider) => ({
-                        value: provider.provider_id,
-                        label: provider.provider_name,
-                      }))}
+                      options={withMissingProviderOption(
+                        rerankProviders.map((provider) => ({
+                          value: provider.provider_id,
+                          label:
+                            provider.provider_display_name?.trim() ||
+                            provider.provider_name,
+                        })),
+                        capability?.rerank?.stale_reason,
+                        capability?.rerank?.provider_id,
+                        rerankProviderId,
+                        t("knowledgeBases.providerMissingOption", {
+                          id: capability?.rerank?.provider_id || "",
+                        }),
+                      )}
                       notFoundContent={t("knowledgeBases.rerankNoProviders")}
                     />
                     <Select
@@ -4685,6 +5198,13 @@ export default function KnowledgeBasesPage() {
                     <div className={styles.settingsFieldLabel}>
                       {t("knowledgeBases.graphModelLabel")}
                     </div>
+                    <MissingProviderNotice
+                      stale={capability?.graph?.stale_reason}
+                      storedId={capability?.graph?.provider_id}
+                      draftId={graphProviderId}
+                      model={capability?.graph?.model || ""}
+                      hintKey="providerMissingGraph"
+                    />
                     <Select
                       value={graphProviderId}
                       onChange={(id) => {
@@ -4692,10 +5212,20 @@ export default function KnowledgeBasesPage() {
                         setGraphModel(undefined);
                       }}
                       placeholder={t("knowledgeBases.selectProvider")}
-                      options={graphProviders.map((provider) => ({
-                        value: provider.provider_id,
-                        label: provider.provider_name,
-                      }))}
+                      options={withMissingProviderOption(
+                        graphProviders.map((provider) => ({
+                          value: provider.provider_id,
+                          label:
+                            provider.provider_display_name?.trim() ||
+                            provider.provider_name,
+                        })),
+                        capability?.graph?.stale_reason,
+                        capability?.graph?.provider_id,
+                        graphProviderId,
+                        t("knowledgeBases.providerMissingOption", {
+                          id: capability?.graph?.provider_id || "",
+                        }),
+                      )}
                       notFoundContent={t("knowledgeBases.graphNoProviders")}
                     />
                     <div className={styles.onnxModelList}>
@@ -4722,6 +5252,11 @@ export default function KnowledgeBasesPage() {
                         </button>
                       ))}
                       {graphProviderId &&
+                      !(
+                        capability?.graph?.stale_reason ===
+                          "provider_not_found" &&
+                        graphProviderId === capability.graph.provider_id
+                      ) &&
                       (graphProviders.find(
                         (provider) => provider.provider_id === graphProviderId,
                       )?.models.length ?? 0) === 0 ? (

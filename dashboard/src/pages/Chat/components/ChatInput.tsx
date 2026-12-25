@@ -23,6 +23,7 @@ import SlashCommandMenu from "./SlashCommandMenu";
 import { textAssistApi } from "../../../api/modules/textAssist";
 import type { ChatAttachment } from "../hooks/useChat";
 import type { AcpSessionMode } from "../../../api/modules/acp";
+import type { UserPreferences } from "../../../api/modules/preferences";
 import type { ResolvedModel } from "../../../api/types";
 import type { KnowledgeBase } from "../../../api/modules/knowledgeBases";
 import type { SkillSpec } from "../../Agent/Skills/useSkills";
@@ -108,6 +109,10 @@ interface ChatInputProps {
   onModelChange?: (model: string | null) => void;
   reasoningMode?: "auto" | "enabled" | "disabled";
   reasoningEffort?: string | null;
+  modelReasoning?: UserPreferences["model_reasoning"];
+  onModelReasoningChange?: (
+    modelReasoning: UserPreferences["model_reasoning"],
+  ) => void;
   onReasoningChange?: (
     mode: "auto" | "enabled" | "disabled",
     effort: string | null,
@@ -125,6 +130,8 @@ interface ChatInputProps {
     mcp_server_name: string;
     label: string;
     kind: string;
+    avatar_icon?: string | null;
+    avatar_url?: string | null;
   }[];
   selectedConnectors?: string[];
   onConnectorsChange?: (names: string[]) => void;
@@ -151,6 +158,8 @@ interface ChatInputProps {
   managed?: boolean;
   /** Quiet controls sitting on the top edge of the composer. */
   leading?: ReactNode;
+  /** Task card docked right above the input box. */
+  taskDock?: ReactNode;
 }
 
 const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
@@ -182,6 +191,8 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
       onModelChange,
       reasoningMode = "auto",
       reasoningEffort = null,
+      modelReasoning,
+      onModelReasoningChange,
       onReasoningChange,
       conversationMode = "craft",
       onConversationModeChange,
@@ -211,6 +222,7 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
       contextUsedTokens = null,
       contextMaxTokens = 128_000,
       leading = null,
+      taskDock = null,
       decisionSaved = 0,
       managed = false,
     },
@@ -481,7 +493,10 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
     }, [text, agentId, threadId]);
     const submitRef = useRef<() => void>(() => {});
 
-    const MIN_TEXTAREA_HEIGHT = isMobile ? 42 : 78;
+    // One text line is 14px * 1.6. Desktop floor is two lines under the old
+    // 78px box (34px still fits one line plus the 4px vertical padding).
+    // The script, not CSS min-height, sets the live box.
+    const MIN_TEXTAREA_HEIGHT = isMobile ? 42 : 34;
 
     const {
       slashMenuOpen,
@@ -886,6 +901,9 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
         {leading ? (
           <div className={styles.composerLeading}>{leading}</div>
         ) : null}
+        {taskDock ? (
+          <div className={styles.composerTaskDock}>{taskDock}</div>
+        ) : null}
         <div className={styles.inputWrapper}>
           {showDrop && (
             <div className={styles.dropOverlay} data-testid="chat-drop-overlay">
@@ -976,6 +994,7 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
             <MentionPickerMenu
               items={mentionItems}
               query={mentionQuery}
+              connectors={availableConnectors}
               agents={mentionAgents}
               subagents={availableSubagents}
               filesLoading={filesLoading}
@@ -1041,11 +1060,14 @@ const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
             contextUsedTokens={contextUsedTokens}
             contextMaxTokens={contextMaxTokens}
             decisionSaved={decisionSaved}
+            onCompact={() => onSend("/compact")}
             availableModels={availableModels}
             selectedModel={selectedModel}
             onModelChange={onModelChange}
             reasoningMode={reasoningMode}
             reasoningEffort={reasoningEffort}
+            modelReasoning={modelReasoning}
+            onModelReasoningChange={onModelReasoningChange}
             onReasoningChange={onReasoningChange}
             conversationMode={conversationMode}
             onConversationModeChange={onConversationModeChange}

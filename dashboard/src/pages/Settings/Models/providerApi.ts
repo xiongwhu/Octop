@@ -11,6 +11,7 @@ export interface TestProviderDraftParams {
   api_fallback?: "none" | "chat_completions";
   extra_json?: string | null;
   embedding?: boolean;
+  rerank?: boolean;
   /** When set, a blank api_key is read from this saved provider. */
   provider_id?: number;
 }
@@ -38,6 +39,7 @@ export async function testProviderDraft(
       api_fallback: params.api_fallback ?? "none",
       extra_json: params.extra_json ?? null,
       embedding: params.embedding === true,
+      rerank: params.rerank === true,
       provider_id: params.provider_id ?? null,
     }),
   });
@@ -85,19 +87,95 @@ export async function fetchProviderModels(
   });
 }
 
-export async function startCodexOAuth() {
+export interface CodexOAuthStatus {
+  connected: boolean;
+  plan_usage_enabled: boolean;
+  email: string;
+  client_id: string;
+  usage_url: string;
+  legacy_token_present: boolean;
+}
+
+export type CodexCatalogResult =
+  | {
+      ok: true;
+      total: number;
+      enabled: number;
+      added: string[];
+      removed: string[];
+      changed: boolean;
+    }
+  | {
+      ok: false;
+      reason: "authorization" | "empty" | "changed" | "unavailable";
+    };
+
+export function syncCodexModels() {
+  return request<CodexCatalogResult>(
+    "/admin/providers/codex-oauth/sync-models",
+    { method: "POST" },
+  );
+}
+
+export interface CodexOAuthPendingResult {
+  catalog?: CodexCatalogResult;
+  status: "pending" | "ok" | "plan_usage_not_granted" | "error";
+  code?: string;
+  error?: string;
+  email?: string;
+  provider_id?: number;
+  provider_name?: string;
+  usage_url?: string;
+}
+
+export async function getCodexOAuthStatus() {
+  return request<CodexOAuthStatus>("/admin/providers/codex-oauth/status");
+}
+
+export async function startCodexOAuth(options?: {
+  new_account?: boolean;
+  force_consent?: boolean;
+}) {
   return request<{
     state_id: string;
-    user_code: string;
-    verification_url: string;
-  }>("/admin/providers/codex-oauth/start", { method: "POST" });
+    authorize_url: string;
+    redirect_uri: string;
+    is_registration: boolean;
+    existing_email: string;
+  }>("/admin/providers/codex-oauth/start", {
+    method: "POST",
+    body: JSON.stringify({
+      new_account: Boolean(options?.new_account),
+      force_consent: Boolean(options?.force_consent),
+    }),
+  });
+}
+
+export async function completeCodexOAuthCallback(
+  stateId: string,
+  callbackUrl: string,
+) {
+  return request<CodexOAuthPendingResult>(
+    "/admin/providers/codex-oauth/callback",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        state_id: stateId,
+        callback_url: callbackUrl,
+      }),
+    },
+  );
 }
 
 export async function pollCodexOAuth(stateId: string) {
-  return request<{
-    status: string;
-    error?: string;
-    provider_id?: number;
-    provider_name?: string;
-  }>(`/admin/providers/codex-oauth/pending/${encodeURIComponent(stateId)}`);
+  return request<CodexOAuthPendingResult>(
+    `/admin/providers/codex-oauth/pending/${encodeURIComponent(stateId)}`,
+  );
+}
+
+export async function logoutCodexOAuth() {
+  return request<{ revocation_confirmed: boolean }>(
+    "/admin/providers/codex-oauth",
+    { method: "DELETE" },
+  );
 }

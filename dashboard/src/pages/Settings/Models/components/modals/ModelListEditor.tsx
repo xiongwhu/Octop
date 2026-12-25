@@ -67,6 +67,7 @@ interface ModelListEditorProps {
   /** API path prefix for test. Defaults to "/providers". */
   apiPrefix?: string;
   canTest?: boolean;
+  catalogManaged?: boolean;
   /** Lock model purpose (embedding lane providers). */
   forcePurpose?: "chat" | "embedding";
   localDownload?: LocalModelDownloadControl;
@@ -96,6 +97,7 @@ export function ModelListEditor({
   onModelsChange,
   apiPrefix = "/providers",
   canTest,
+  catalogManaged = false,
   forcePurpose,
   localDownload,
   onTestModel,
@@ -165,7 +167,7 @@ export function ModelListEditor({
       title: t("models.removeModel"),
       content: t("models.removeModelConfirm", {
         name: modelName,
-        provider: provider.name,
+        provider: provider.display_name?.trim() || provider.name,
       }),
       okText: t("common.delete"),
       okButtonProps: { danger: true },
@@ -194,9 +196,8 @@ export function ModelListEditor({
     if (onTestModel) {
       return onTestModel(modelId, modelName, apiMode, apiFallback);
     }
-    const isEmbedding =
-      embedding ??
-      (isOnnx || isEmbeddingModel(models.find((m) => m.id === modelId)));
+    const model = models.find((m) => m.id === modelId);
+    const isEmbedding = embedding ?? (isOnnx || isEmbeddingModel(model));
     return request<{
       ok: boolean;
       latency_ms?: number;
@@ -210,6 +211,7 @@ export function ModelListEditor({
         api_mode: apiMode,
         api_fallback: apiFallback,
         embedding: isEmbedding,
+        rerank: isRerankModel(model ?? { id: modelId }),
       }),
     });
   };
@@ -647,13 +649,15 @@ export function ModelListEditor({
                     }
                     disabled={isCurrentEditing}
                   />
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    icon={<Trash2 size={14} />}
-                    onClick={() => handleRemoveModel(m.id, m.name)}
-                  />
+                  {!catalogManaged && (
+                    <Button
+                      type="text"
+                      size="small"
+                      danger
+                      icon={<Trash2 size={14} />}
+                      onClick={() => handleRemoveModel(m.id, m.name)}
+                    />
+                  )}
                 </div>
               </div>
             );
@@ -708,6 +712,7 @@ export function ModelListEditor({
                       style={{ marginBottom: 12 }}
                     >
                       <Select
+                        disabled={catalogManaged}
                         options={[
                           {
                             value: "chat_completions",
@@ -732,6 +737,7 @@ export function ModelListEditor({
                       style={{ marginBottom: 12 }}
                     >
                       <Select
+                        disabled={catalogManaged}
                         options={[
                           {
                             value: "none",
@@ -1085,7 +1091,7 @@ export function ModelListEditor({
             </div>
           </Form>
         </div>
-      ) : (
+      ) : catalogManaged ? null : (
         <Button
           type="dashed"
           block

@@ -1,3 +1,4 @@
+import { brandMark, useBranding } from "../../context/branding";
 import {
   useCallback,
   useEffect,
@@ -10,14 +11,14 @@ import { Button, Modal, Tour, theme, type TourStepProps } from "antd";
 import {
   ArrowLeft,
   ArrowRight,
-  BookOpen,
-  Bot,
   Check,
   Cpu,
+  Database,
+  GraduationCap,
   Lightbulb,
-  MessageSquare,
+  MessageSquareText,
   Package,
-  Radio,
+  Waypoints,
   type LucideProps,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
@@ -37,11 +38,11 @@ import {
 import styles from "./OnboardingGuide.module.less";
 
 const STEP_ICONS: Record<OnboardingStepKey, ComponentType<LucideProps>> = {
-  chat: MessageSquare,
-  experts: Bot,
+  chat: MessageSquareText,
+  experts: GraduationCap,
   models: Cpu,
-  channels: Radio,
-  knowledgeBases: BookOpen,
+  channels: Waypoints,
+  knowledgeBases: Database,
   skillPackages: Package,
 };
 
@@ -51,6 +52,7 @@ const ACTIVE_ATTR = "data-onboarding-active";
 type Phase = "intro" | "tour" | "done";
 
 interface OnboardingGuideProps {
+  onCompleted?: () => void;
   open: boolean;
   onClose: () => void;
 }
@@ -81,9 +83,11 @@ function sidePlacement(step: OnboardingStep): TourStepProps["placement"] {
  * user on the server, so it does not open by itself again.
  */
 export default function OnboardingGuide({
+  onCompleted,
   open,
   onClose,
 }: OnboardingGuideProps) {
+  const customMark = brandMark(useBranding());
   const { t } = useTranslation();
   const navigate = useNavigate();
   const isMobile = useIsMobile();
@@ -107,9 +111,10 @@ export default function OnboardingGuide({
       if (path) navigate(path);
       void preferencesApi
         .patch({ onboarding_completed: true })
+        .then(() => onCompleted?.())
         .catch(() => undefined);
     },
-    [navigate, onClose],
+    [navigate, onClose, onCompleted],
   );
 
   const touring = open && phase === "tour";
@@ -200,9 +205,10 @@ export default function OnboardingGuide({
       >
         <div className={styles.intro}>
           <img
-            src={publicUrl("octop-mascot-peek.webp")}
+            src={customMark ?? publicUrl("octop-mascot-peek.webp")}
             alt=""
             className={styles.mascot}
+            style={customMark ? { marginBottom: 8 } : undefined}
             draggable={false}
           />
           <h3 className={styles.heroTitle}>{t("onboarding.intro.title")}</h3>

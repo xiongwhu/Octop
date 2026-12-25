@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from octop.api.common.public_base import resolve_public_base
 from octop.api.deps import current_user, get_server, require_permission
@@ -75,6 +75,8 @@ from octop.infra.connectors.wps_auth import (
     poll_wps_browser_login,
     start_wps_browser_login,
 )
+from octop.infra.control import computer_use_session
+from octop.infra.control.computer_use import COMPUTER_USE_CONNECTOR_KIND
 from octop.infra.db.repos.connectors import ConnectorRepo
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.users.groups import (
@@ -82,6 +84,7 @@ from octop.infra.users.groups import (
     RESOURCE_CONNECTOR,
     GroupAccess,
 )
+from octop.infra.users.permissions import user_has_permission
 from octop.infra.utils.locale import resolve_request_locale
 from octop.infra.utils.ulid import new_ulid
 
@@ -192,17 +195,8 @@ class CustomMcpServerPatchBody(BaseModel):
     shared: bool | None = None
     visibility: Literal["owner", "all", "groups"] | None = None
     group_ids: list[str] | None = None
-
-    @model_validator(mode="after")
-    def _require_one_field(self) -> CustomMcpServerPatchBody:
-        if (
-            self.enabled is None
-            and self.default_open is None
-            and self.shared is None
-            and self.visibility is None
-        ):
-            raise ValueError("provide enabled, default_open, shared and/or visibility")
-        return self
+    env: dict[str, str | None] | None = None
+    headers: dict[str, str | None] | None = None
 
 
 class CustomMcpTestBody(BaseModel):
@@ -722,6 +716,15 @@ def _is_public_http_uri(uri: str) -> bool:
     return parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}
 
 
+def _assert_computer_use_permission(kind: str, user: Any) -> None:
+    if kind == COMPUTER_USE_CONNECTOR_KIND and not user_has_permission(user, "desktop"):
+        raise OctopError(
+            ErrorCode.FORBIDDEN,
+            "permission required",
+            details={"permission": "desktop"},
+        )
+
+
 @router.get("/connectors/catalog", summary="Connector catalog")
 async def get_catalog(
     request: Request,
@@ -729,8 +732,8 @@ async def get_catalog(
     server: Any = Depends(get_server),
 ) -> list[dict[str, Any]]:
     """List supported connector kinds and whether OAuth is configured for each."""
-    del user
     settings = server.services.settings_repo
+    allow_desktop = user_has_permission(user, "desktop")
     return [
         catalog_entry_to_dict(
             e,
@@ -738,6 +741,7 @@ async def get_catalog(
             locale=resolve_request_locale(request),
         )
         for e in list_catalog()
+        if allow_desktop or e.kind != COMPUTER_USE_CONNECTOR_KIND
     ]
 
 
@@ -798,7 +802,13 @@ async def put_custom_mcp(
     """Replace the user's custom MCP servers document and reload agents."""
     svc = _connector_service(server)
     parent_id = _custom_parent_id(server, user.id)
-    before = set(svc.get_custom_servers(user.id))
+    before_servers = svc.get_custom_servers(user.id)
+    before = set(before_servers)
+    before_any_shared = any(
+        isinstance(spec, dict)
+        and (spec.get("shared") is True or spec.get("visibility") in ("all", "groups"))
+        for spec in before_servers.values()
+    )
     _validate_custom_server_map(server, body.servers)
     try:
         servers = svc.put_custom_servers(user.id, body.servers)
@@ -817,8 +827,11 @@ async def put_custom_mcp(
     _schedule_connector_reload(
         server,
         user.id,
-        all_users=any(
-            isinstance(spec, dict) and spec.get("shared") is True for spec in servers.values()
+        all_users=before_any_shared
+        or any(
+            isinstance(spec, dict)
+            and (spec.get("shared") is True or spec.get("visibility") in ("all", "groups"))
+            for spec in servers.values()
         ),
     )
     return {"servers": redact_servers_for_api(servers)}
@@ -835,7 +848,25 @@ async def patch_custom_mcp_server(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Update ``enabled``, ``default_open``, or who may use one custom MCP server."""
+    if (
+        body.enabled is None
+        and body.default_open is None
+        and body.shared is None
+        and body.visibility is None
+        and body.env is None
+        and body.headers is None
+    ):
+        from octop.i18n.domains.errors import error_message  # noqa: PLC0415
+
+        raise OctopError(
+            ErrorCode.CONNECTOR_MCP_PATCH_EMPTY,
+            error_message(ErrorCode.CONNECTOR_MCP_PATCH_EMPTY.value, "en"),
+        )
     svc = _connector_service(server)
+    before_spec = svc.get_custom_servers(user.id).get(server_name)
+    was_shared = isinstance(before_spec, dict) and (
+        before_spec.get("shared") is True or before_spec.get("visibility") in ("all", "groups")
+    )
     if body.visibility is not None:
         _validate_connector_visibility(server, visibility=body.visibility, group_ids=body.group_ids)
     try:
@@ -847,6 +878,8 @@ async def patch_custom_mcp_server(
             shared=body.shared,
             visibility=body.visibility,
             group_ids=body.group_ids,
+            env=body.env,
+            headers=body.headers,
         )
     except KeyError as exc:
         raise OctopError(
@@ -854,7 +887,20 @@ async def patch_custom_mcp_server(
         ) from exc
     except ValueError as exc:
         raise OctopError(ErrorCode.CONNECTOR_INVALID_CREDENTIALS, str(exc)) from exc
-    _schedule_connector_reload(server, user.id, all_users=body.shared is not None)
+    patched_spec = servers.get(server_name)
+    reload_all_users = (
+        was_shared
+        or body.shared is not None
+        or body.visibility is not None
+        or (
+            isinstance(patched_spec, dict)
+            and (
+                patched_spec.get("shared") is True
+                or patched_spec.get("visibility") in ("all", "groups")
+            )
+        )
+    )
+    _schedule_connector_reload(server, user.id, all_users=reload_all_users)
     return {"servers": redact_servers_for_api(servers)}
 
 
@@ -1028,6 +1074,7 @@ async def create_instance(
         raise OctopError(ErrorCode.CONNECTOR_KIND_UNSUPPORTED, f"unknown kind {body.kind!r}")
     if entry.phase != "available":
         raise OctopError(ErrorCode.CONNECTOR_KIND_UNSUPPORTED, f"{body.kind} not available")
+    _assert_computer_use_permission(body.kind, user)
 
     repo = server.services.repos.connector_repo
     svc = _connector_service(server)
@@ -1226,6 +1273,8 @@ async def patch_instance(
     assert inst is not None
     refreshed = repo.get(instance_id)
     assert refreshed is not None
+    if refreshed.kind == COMPUTER_USE_CONNECTOR_KIND and refreshed.status != "active":
+        await computer_use_session.close(instance_id)
     _schedule_connector_reload(
         server,
         refreshed.user_id,
@@ -1308,6 +1357,8 @@ async def delete_instance(
         GroupAccess(server.services.repos).clear(RESOURCE_CONNECTOR, instance_id)
     if cli_creds is not None:
         cleanup_creds_cli_dirs(inst.kind, cli_creds)
+    if inst.kind == COMPUTER_USE_CONNECTOR_KIND:
+        await computer_use_session.close(instance_id)
     _schedule_connector_reload(
         server,
         user_id,
@@ -1379,12 +1430,12 @@ async def test_credentials(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Validate credentials before creating an instance (no persistence)."""
-    del user
     entry = get_catalog_entry(body.kind)
     if entry is None:
         raise OctopError(ErrorCode.CONNECTOR_KIND_UNSUPPORTED, f"unknown kind {body.kind!r}")
     if entry.phase != "available":
         raise OctopError(ErrorCode.CONNECTOR_KIND_UNSUPPORTED, f"{body.kind} not available")
+    _assert_computer_use_permission(body.kind, user)
     try:
         cred_payload = await prepare_probe_credentials(
             body.kind,
@@ -1423,7 +1474,7 @@ async def connector_cli_status(
     user: Any = Depends(current_user),
 ) -> dict[str, Any]:
     """Report whether the host binary is on PATH (no side effects)."""
-    del user
+    _assert_computer_use_permission(kind, user)
     if get_cli_install_spec(kind) is None:
         raise OctopError(
             ErrorCode.CONNECTOR_KIND_UNSUPPORTED,
@@ -1441,13 +1492,14 @@ async def connector_cli_status(
 )
 async def connector_install_cli(
     kind: str,
-    _: Any = Depends(require_permission("connectors")),
+    user: Any = Depends(require_permission("connectors")),
 ) -> dict[str, Any]:
     """Run ``npm install -g`` for the connector CLI on the Octop host (admin only).
 
     Always returns a structured body (even on failure) including ``install_command``
     and documentation URLs so the UI can guide manual install.
     """
+    _assert_computer_use_permission(kind, user)
     if get_cli_install_spec(kind) is None:
         raise OctopError(
             ErrorCode.CONNECTOR_KIND_UNSUPPORTED,
